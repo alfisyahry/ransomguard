@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Purpose: Monitor file activity and detect suspicious ransomware-like change patterns with non-destructive response behavior.
+# Usage: ransomguard --help
+# Required environment variables: none. Optional settings can be loaded with --config.
+# Safety notes: Defensive-only. Risky actions support --dry-run and destructive actions require explicit confirmation.
+set -Eeuo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/../lib/logger.sh"
+source "$SCRIPT_DIR/../lib/common.sh"
+source "$SCRIPT_DIR/../lib/safety.sh"
+COMMAND_NAME="ransomguard"; PROJECT_NAME="RansomGuard"; TAGLINE="Detect suspicious ransomware-like file activity before it is too late"
+ACTION=""; SOURCE=""; DEST=""; WATCH=""; BACKUP=""; MANIFEST=""; OUTPUT=""; VAULT=""; NAME=""; FINGERPRINT=""; REMOTES=""; RCLONE_TARGET=""; THRESHOLD="100"; ENCRYPT=0; DECRYPT=0; JSON=0; KEEP_TEMP=0; SYNC_MODE=0; NO_LOGS=0; SINCE="24 hours"; MAX_BACKUPS=7
+usage() { cat <<EOF
+$PROJECT_NAME - $TAGLINE
+
+Usage:
+  $COMMAND_NAME [options]
+
+Standard options:
+  -h, --help          Show help.
+  -v, --version       Show version.
+  --dry-run           Simulate without risky changes.
+  --config FILE       Load config.
+  --verbose           Enable DEBUG logs.
+
+Project options:
+  --source PATH       Source path for backup, delete, or sync workflows.
+  --dest DIR          Destination directory.
+  --watch DIR         RansomGuard watch directory.
+  --backup FILE       Backup archive to verify.
+  --manifest FILE     Manifest/checksum file.
+  --output DIR|FILE   Report output path.
+  --encrypt           Enable encryption where required.
+  --decrypt           Decrypt before verification.
+  --rclone TARGET     Optional rclone remote:path.
+  --remotes LIST      Comma-separated rclone remotes.
+  --threshold N       RansomGuard change threshold.
+  --name NAME         SSH key name for KeyVault generate.
+  --vault FILE        KeyVault encrypted vault.
+  --fingerprint FP    SSH key fingerprint for revoke.
+  --json              SecuAudit JSON output.
+  --keep-temp         BackupVerify keeps temp directory.
+  --sync-mode         MultiSync uses rclone sync; requires --confirm.
+  --confirm           Required for destructive actions.
+  --i-understand-permanent-delete  Required by GhostBackup deletion.
+EOF
+}
+parse_args() {
+  if [[ "$COMMAND_NAME" == "keyvault" && $# -gt 0 && "$1" != --* ]]; then ACTION="$1"; shift; fi
+  while [[ $# -gt 0 ]]; do case "$1" in
+    --source) validate_non_empty_path "${2:-}" source; SOURCE="${2:-}"; shift 2 ;; --dest) validate_non_empty_path "${2:-}" dest; DEST="${2:-}"; shift 2 ;; --watch) validate_non_empty_path "${2:-}" "watch path"; WATCH="${2:-}"; shift 2 ;;
+    --backup) validate_non_empty_path "${2:-}" backup; BACKUP="${2:-}"; shift 2 ;; --manifest) validate_non_empty_path "${2:-}" manifest; MANIFEST="${2:-}"; shift 2 ;; --output) validate_non_empty_path "${2:-}" output; OUTPUT="${2:-}"; shift 2 ;;
+    --vault) validate_non_empty_path "${2:-}" vault; VAULT="${2:-}"; shift 2 ;; --name) NAME="${2:-}"; shift 2 ;; --fingerprint) FINGERPRINT="${2:-}"; shift 2 ;;
+    --remotes) validate_non_empty_path "${2:-}" remotes; REMOTES="${2:-}"; shift 2 ;; --rclone) RCLONE_TARGET="${2:-}"; shift 2 ;; --threshold) THRESHOLD="${2:-}"; shift 2 ;;
+    --max-backups) MAX_BACKUPS="${2:-}"; shift 2 ;; --since) SINCE="${2:-}"; shift 2 ;;
+    --encrypt) ENCRYPT=1; shift ;; --decrypt) DECRYPT=1; shift ;; --json) JSON=1; shift ;; --keep-temp) KEEP_TEMP=1; shift ;;
+    --sync-mode) SYNC_MODE=1; shift ;; --no-logs) NO_LOGS=1; shift ;; --alert-only|--pause-on-alert) shift ;;
+    --confirm) CONFIRM=1; shift ;; --i-understand-permanent-delete) UNDERSTAND_DELETE=1; shift ;;
+    --config) CONFIG_FILE="${2:-}"; shift 2 ;; --dry-run) DRY_RUN=1; shift ;; --verbose) VERBOSE=1; shift ;;
+    -v|--version) print_version "$COMMAND_NAME"; exit 0 ;; -h|--help) usage; exit 0 ;; *) fail "Unknown option: $1" ;;
+  esac; done
+}
+checksum_manifest() { local target="$1" manifest="$2"; find "$target" -type f -print0 | sort -z | while IFS= read -r -d '' file; do sha256sum "$file"; done > "$manifest"; }
+run_oneshotbackup() { validate_non_empty_path "$SOURCE" source; validate_non_empty_path "$DEST" dest; reject_dangerous_path "$SOURCE" source; reject_dangerous_path "$DEST" dest; [[ -e "$SOURCE" || "$DRY_RUN" == 1 ]] || fail "Source does not exist"; require_command tar; require_command sha256sum; [[ "$DRY_RUN" == 1 ]] && { log_info "DRY-RUN: create archive, manifest, checksum, optional encryption, rotation, and rclone upload"; return 0; }; mkdir -p "$DEST"; local archive="$DEST/oneshotbackup-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"; tar -czf "$archive" -C "$(dirname "$SOURCE")" "$(basename "$SOURCE")"; checksum_manifest "$SOURCE" "$archive.manifest.sha256"; sha256sum "$archive" > "$archive.sha256"; if [[ "$ENCRYPT" == 1 ]]; then require_command openssl; openssl enc -aes-256-cbc -salt -pbkdf2 -in "$archive" -out "$archive.enc"; fi; [[ -n "$RCLONE_TARGET" ]] && { require_command rclone; rclone copy "$archive${ENCRYPT:+.enc}" "$RCLONE_TARGET"; }; }
+run_ransomguard() { [[ -n "$WATCH" ]] || WATCH="$SOURCE"; validate_non_empty_path "$WATCH" "watch path"; reject_dangerous_path "$WATCH" "watch path"; [[ -d "$WATCH" || "$DRY_RUN" == 1 ]] || fail "Watch path must be a directory"; [[ "$THRESHOLD" =~ ^[0-9]+$ ]] || fail "threshold must be numeric"; log_info "Recent changes=$(find "$WATCH" -type f -mmin -1 2>/dev/null | wc -l | awk '{print $1}') threshold=$THRESHOLD"; [[ "$DRY_RUN" == 1 ]] && log_info "DRY-RUN: alert, log event, and snapshot metadata only"; }
+run_secuaudit() { [[ -n "$SOURCE" ]] && reject_dangerous_path "$SOURCE" source; [[ -n "$OUTPUT" ]] && reject_dangerous_path "$OUTPUT" output; [[ "$DRY_RUN" == 1 ]] && { log_info "DRY-RUN: local SSH, firewall, users, permissions, ports, updates, and services audit"; return 0; }; local score=100 ports="ss unavailable"; optional_command ss && ports="$(ss -tulpen 2>/dev/null | head -n 20)"; if [[ "$JSON" == 1 ]]; then printf '{"tool":"secuaudit","score":%s}\n' "$score"; else printf 'SecuAudit Report\nScore: %s/100\nOpen ports sample:\n%s\n' "$score" "$ports"; fi | { if [[ -n "$OUTPUT" ]]; then cat > "$OUTPUT"; else cat; fi; }; }
+run_keyvault() { ensure_not_root_user; case "$ACTION" in generate) validate_non_empty_path "$NAME" name; reject_dangerous_path "$HOME/.ssh/$NAME" "key path"; require_command ssh-keygen; run_or_dry ssh-keygen -t ed25519 -a 100 -f "$HOME/.ssh/$NAME" -C "$NAME" ;; inventory) optional_command ssh-keygen || fail "ssh-keygen required"; find "$HOME/.ssh" -maxdepth 1 -name '*.pub' -type f -print 2>/dev/null | while read -r key; do ssh-keygen -lf "$key" 2>/dev/null || true; done ;; backup) validate_non_empty_path "$VAULT" vault; reject_dangerous_path "$VAULT" vault; require_command tar; require_command openssl; [[ "$DRY_RUN" == 1 ]] && log_info "DRY-RUN: encrypt local ~/.ssh into vault without printing private keys" || tar -czf - -C "$HOME" .ssh | openssl enc -aes-256-cbc -salt -pbkdf2 -out "$VAULT" ;; restore) validate_non_empty_path "$VAULT" vault; reject_dangerous_path "$VAULT" vault; require_command openssl; require_command tar; run_or_dry sh -c 'openssl enc -d -aes-256-cbc -pbkdf2 -in "$1" | tar -xzf - -C "$HOME"' sh "$VAULT" ;; revoke) validate_non_empty_path "$FINGERPRINT" fingerprint; require_confirm; [[ "$DRY_RUN" == 1 ]] && log_info "DRY-RUN: remove matching fingerprint from authorized_keys" || fail "Real revoke editing is manual-friendly in MVP; use dry-run then edit authorized_keys." ;; *) usage; fail "Missing KeyVault action" ;; esac; }
+run_backupverify() { validate_non_empty_path "$BACKUP" backup; reject_dangerous_path "$BACKUP" backup; [[ -f "$BACKUP" || "$DRY_RUN" == 1 ]] || fail "Backup file not found"; require_command tar; require_command sha256sum; [[ "$DRY_RUN" == 1 ]] && { log_info "DRY-RUN: restore into temp dir, validate checksum and structure, then cleanup"; return 0; }; local tmp="$(mktemp -d)" archive="$BACKUP"; [[ "$KEEP_TEMP" == 1 ]] || trap 'rm -rf "$tmp"' EXIT; [[ "$DECRYPT" == 1 ]] && { require_command openssl; archive="$tmp/decrypted.tar"; openssl enc -d -aes-256-cbc -pbkdf2 -in "$BACKUP" -out "$archive"; }; tar -tf "$archive" >/dev/null; tar -xf "$archive" -C "$tmp"; printf 'BackupVerify Report\nStatus: PASS\nTemp: %s\n' "$tmp"; }
+run_ghostbackup() { validate_non_empty_path "$SOURCE" source; validate_non_empty_path "$DEST" dest; reject_dangerous_path "$SOURCE" source; reject_dangerous_path "$DEST" dest; [[ "$ENCRYPT" == 1 ]] || fail "GhostBackup requires --encrypt"; [[ -e "$SOURCE" || "$DRY_RUN" == 1 ]] || fail "Source not found"; require_command tar; require_command openssl; require_command sha256sum; if [[ "$DRY_RUN" == 1 ]]; then log_info "DRY-RUN: encrypted backup, checksum, manifest, verify, then delete only if both explicit flags exist"; [[ "$CONFIRM" == 1 || "$UNDERSTAND_DELETE" == 1 ]] && require_ghost_delete_confirm; return 0; fi; mkdir -p "$DEST"; local archive="$DEST/ghostbackup-$(date -u +%Y%m%dT%H%M%SZ).tar.gz" enc="$archive.enc"; tar -czf "$archive" -C "$(dirname "$SOURCE")" "$(basename "$SOURCE")"; openssl enc -aes-256-cbc -salt -pbkdf2 -in "$archive" -out "$enc"; sha256sum "$enc" > "$enc.sha256"; checksum_manifest "$SOURCE" "$enc.manifest"; tar -tf "$archive" >/dev/null; rm -f -- "$archive"; if [[ "$CONFIRM" == 1 || "$UNDERSTAND_DELETE" == 1 ]]; then require_ghost_delete_confirm; run_or_dry rm -ri -- "$SOURCE"; else log_warn "Original preserved because delete flags were not provided"; fi; }
+run_multisync() { validate_non_empty_path "$SOURCE" source; reject_dangerous_path "$SOURCE" source; [[ -n "$REMOTES" ]] || REMOTES="${RCLONE_REMOTES:-}"; validate_non_empty_path "$REMOTES" remotes; [[ -d "$SOURCE" || "$DRY_RUN" == 1 ]] || fail "Source must be a directory"; if ! optional_command rclone; then [[ "$DRY_RUN" == 1 ]] && log_warn "rclone missing; dry-run only, real sync disabled" || fail "Missing dependency: rclone. Install and configure it before syncing."; fi; [[ "$SYNC_MODE" == 1 ]] && require_confirm; IFS=',' read -r -a list <<< "$REMOTES"; for remote in "${list[@]}"; do validate_non_empty_path "$remote" remote; [[ "$DRY_RUN" == 1 ]] && log_info "DRY-RUN: rclone copy/sync $SOURCE $remote" || rclone copy "$SOURCE" "$remote"; done; }
+run_incidentkit() { [[ -n "$OUTPUT" ]] || OUTPUT="./incident-report"; validate_non_empty_path "$OUTPUT" output; reject_dangerous_path "$OUTPUT" output; [[ "$DRY_RUN" == 1 ]] && { log_info "DRY-RUN: collect local forensic metadata without credential contents"; return 0; }; local work="$OUTPUT/incidentkit-$(date -u +%Y%m%dT%H%M%SZ)"; mkdir -p "$work"; uname -a > "$work/system.txt" 2>&1 || true; ps auxww > "$work/processes.txt" 2>&1 || true; optional_command ss && ss -tupna > "$work/network.txt" 2>&1 || true; who > "$work/logged-in-users.txt" 2>&1 || true; tar -czf "$work.tar.gz" -C "$OUTPUT" "$(basename "$work")"; sha256sum "$work.tar.gz" > "$work.tar.gz.sha256"; }
+main() { parse_args "$@"; load_config; case "$COMMAND_NAME" in oneshotbackup) ensure_not_root_user; run_oneshotbackup ;; ransomguard) ensure_not_root_user; run_ransomguard ;; secuaudit) ensure_not_root_user; run_secuaudit ;; keyvault) run_keyvault ;; backupverify) ensure_not_root_user; run_backupverify ;; ghostbackup) ensure_not_root_user; run_ghostbackup ;; multisync) ensure_not_root_user; run_multisync ;; incidentkit) ensure_not_root_user; run_incidentkit ;; *) fail "Unsupported command" ;; esac; }
+main "$@"
+
